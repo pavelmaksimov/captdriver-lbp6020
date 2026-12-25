@@ -29,6 +29,7 @@ struct capt_status_s {
 	uint16_t page_out;
 	uint16_t page_completed;
 	uint16_t page_received;
+	uint16_t capt_job;         /* GetExtendedStatus bytes 29-30 (CAPTJob#) on CAPT 3.0 */
 	uint8_t  buf_level;        /* BufLevel low byte from GetBasicStatus bytes 5-6 */
 	uint8_t  xstat_cnt;        /* GetExtendedStatus byte 10 (Cnt) engine comm flags */
 	uint8_t  xstat_pap;        /* GetExtendedStatus byte 11 (Pap) paper availability */
@@ -108,6 +109,8 @@ static inline bool FLAG(const struct capt_status_s *status, enum capt_flags flag
 #define CAPT_XSTAT_PRINTED_LO 20  /* byte 21: Printed counter low */
 #define CAPT_XSTAT_PRINTED_HI 21  /* byte 22: Printed counter high */
 #define CAPT_XSTAT_LED      24  /* byte 25: LED/internal status code */
+#define CAPT_XSTAT_JOB_LO   28  /* byte 29: CAPTJob# low (CAPT 3.0) */
+#define CAPT_XSTAT_JOB_HI   29  /* byte 30: CAPTJob# high (CAPT 3.0) */
 
 /* ---------------------------------------------------------------------------
  * GetBasicStatus / GetExtendedStatus byte 1 flag bits (for raw byte access)
@@ -200,13 +203,17 @@ static inline bool FLAG(const struct capt_status_s *status, enum capt_flags flag
 #define CAPT_HOSTERR_CLEANING   0x00000004
 
 /* ---------------------------------------------------------------------------
- * SetJobInfo2 JobFlag values
+ * SetJobInfo2 JobFlag values (CAPT 3.0 captmoncnabf C_Port::SetJobInfo)
  * ---------------------------------------------------------------------------*/
-#define CAPT_JOBFLAG_START  1   /* job start */
-#define CAPT_JOBFLAG_CONT   2   /* job continuation */
-#define CAPT_JOBFLAG_END    6   /* job end (Windows canonical; use this) */
-#define CAPT_JOBFLAG_END_LIN 3  /* job end (Linux driver) */
-#define CAPT_JOBFLAG_ABORT  4   /* job abort (unconfirmed) */
+#define CAPT_JOBFLAG_START        1  /* job start */
+#define CAPT_JOBFLAG_CONT         2  /* job continuation */
+#define CAPT_JOBFLAG_COMPLETE     3  /* job complete (closes CAPTJob# on CAPT 3.0) */
+#define CAPT_JOBFLAG_END_LIN      3  /* job end (Linux driver) */
+#define CAPT_JOBFLAG_ABORT        4  /* job abort (closes CAPTJob# on CAPT 3.0) */
+#define CAPT_JOBFLAG_CLEANUP      5  /* stale job cleanup (closes lingering CAPTJob#) */
+#define CAPT_JOBFLAG_SENDCOMPLETE 6  /* send complete / LateRelease (keeps CAPTJob# open) */
+#define CAPT_JOBFLAG_END          6  /* job end (CAPT 2.0 compat) */
+#define CAPT_JOBFLAG_ERROR        7  /* job error */
 
 /* ---------------------------------------------------------------------------
  * GoOnline magic payload (4 bytes, rest zeros)

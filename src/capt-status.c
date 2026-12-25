@@ -85,6 +85,7 @@ static void decode_status(const uint8_t *s, size_t size)
 	status.page_completed = WORD(s[20], s[21]); /* PrintedPage ("page safe") */
 	/* On CAPT 3.0 88-byte payload (RESGETEXTENDEDSTATUS2), s[28..29] is CAPTJob#
 	 * and s[34..35] is StartPrintCount (incremented AFTER 0xE0A7 StartPrint). */
+	status.capt_job       = WORD(s[CAPT_XSTAT_JOB_LO], s[CAPT_XSTAT_JOB_HI]);
 	status.page_received  = WORD(s[34], s[35]);
 
 	status.status[4] = WORD(s[24], s[25]);
@@ -93,10 +94,11 @@ static void decode_status(const uint8_t *s, size_t size)
 
 	status.status[6] = WORD(s[38], s[39]);
 
-	fprintf(stderr, "DEBUG: CAPT: xstatus Bas=0x%04x Buf=%u Aux=0x%02x Cnt=0x%02x Pap=0x%02x Eng=0x%04x Pages=%u/%u/%u/%u\n",
+	fprintf(stderr, "DEBUG: CAPT: xstatus Bas=0x%04x Buf=%u Aux=0x%02x Cnt=0x%02x Pap=0x%02x Eng=0x%04x Pages=%u/%u/%u/%u Job=%u\n",
 		status.status[0], CAPT_BUFLEVEL_SLOTS(status.buf_level),
 		status.aux, status.xstat_cnt, status.xstat_pap, status.xstat_eng,
-		status.page_decoding, status.page_printing, status.page_out, status.page_completed);
+		status.page_decoding, status.page_printing, status.page_out, status.page_completed,
+		status.capt_job);
 }
 
 static void download_status(uint16_t cmd)

@@ -106,6 +106,7 @@ static void lbp2900_wait_ready(const struct printer_ops_s *ops)
 static void check_cancel(struct printer_state_s *state)
 {
 	if (capt_cancel_requested) {
+		capt_cancel_requested = 0;
 		fprintf(stderr, "WARNING: CAPT: cancel signal received, cleaning up job %u\n", job);
 		if (state && state->ops && state->ops->cancel_cleanup)
 			state->ops->cancel_cleanup(state);
@@ -115,33 +116,59 @@ static void check_cancel(struct printer_state_s *state)
 
 static void log_xstatus_milestone(const char *tag, const struct capt_status_s *s)
 {
-	fprintf(stderr, "WARNING: CAPT: [%s] Bas=0x%04x Buf=%u Aux=0x%02x Cnt=0x%02x Pap=0x%02x Eng=0x%04x Pages=%u/%u/%u/%u (recv=%u)\n",
+	fprintf(stderr, "WARNING: CAPT: [%s] Bas=0x%04x Buf=%u Aux=0x%02x Cnt=0x%02x Pap=0x%02x Eng=0x%04x Pages=%u/%u/%u/%u (recv=%u) Job=%u\n",
 		tag, s->status[0], CAPT_BUFLEVEL_SLOTS(s->buf_level),
 		s->aux, s->xstat_cnt, s->xstat_pap, s->xstat_eng,
-		s->page_decoding, s->page_printing, s->page_out, s->page_completed, s->page_received);
+		s->page_decoding, s->page_printing, s->page_out, s->page_completed,
+		s->page_received, s->capt_job);
 }
 
-static void send_job_start_capt3(uint8_t fg, uint16_t page)
+static uint8_t send_job_start_capt3_for_job(uint16_t job_id, uint8_t fg, uint16_t page, bool zero_time)
 {
-	uint8_t ml = 0x00;
-	uint8_t ul = 0x00;
-	uint8_t nl = 0x00;
-	time_t rawtime = time(NULL);
-	const struct tm *tm = localtime(&rawtime);
-	uint8_t buf[32 + 40];
-	uint8_t head[32] = {
-		0x00, 0x00, 0x00, 0x00, LO(page), HI(page), 0x00, 0x00,
-		ml, 0x00, ul, 0x00, nl, 0x00, 0x00, 0x00,
-		fg, 0x01, LO(job), HI(job),
-		/* -60 */  0xC4, 0xFF,
-		/* -120 */ 0x88, 0xFF,
-		LO(tm->tm_year), HI(tm->tm_year), (uint8_t) tm->tm_mon, (uint8_t) tm->tm_mday,
-		(uint8_t) tm->tm_hour, (uint8_t) tm->tm_min, (uint8_t) tm->tm_sec,
-		0x01,
-	};
-	memcpy(buf, head, sizeof(head));
-	memset(buf + 32, 0, 40);
-	capt_sendrecv(CAPT_SET_JOB_INFO2, buf, sizeof(buf), NULL, 0);
+	uint8_t buf[72];
+	uint8_t reply[8] = { 0 };
+	size_t rsize = sizeof(reply);
+
+	memset(buf, 0, sizeof(buf));
+	buf[4]  = LO(page);
+	buf[5]  = HI(page);
+	buf[16] = fg;
+	buf[17] = 0x01; /* NumberUp */
+	buf[18] = LO(job_id);
+	buf[19] = HI(job_id);
+
+	if (!zero_time) {
+		time_t rawtime = time(NULL);
+		const struct tm *tm = localtime(&rawtime);
+		int16_t tz = (int16_t)(timezone / 60);
+		uint16_t year = (uint16_t)(tm->tm_year + 1900);
+		uint8_t month = (uint8_t)(tm->tm_mon + 1);
+
+		buf[20] = (uint8_t)(tz & 0xFF);
+		buf[21] = (uint8_t)((tz >> 8) & 0xFF);
+		buf[22] = (uint8_t)(tz & 0xFF);
+		buf[23] = (uint8_t)((tz >> 8) & 0xFF);
+		buf[24] = LO(year);
+		buf[25] = HI(year);
+		buf[26] = month;
+		buf[27] = (uint8_t)tm->tm_mday;
+		buf[28] = (uint8_t)tm->tm_hour;
+		buf[29] = (uint8_t)tm->tm_min;
+		buf[30] = (uint8_t)tm->tm_sec;
+		buf[31] = (tm->tm_isdst > 0) ? 0x03 : 0x02;
+	}
+
+	capt_sendrecv(CAPT_SET_JOB_INFO2, buf, sizeof(buf), reply, &rsize);
+	if (rsize >= 1 && (reply[0] & 0x80)) {
+		fprintf(stderr, "WARNING: CAPT: SetJobInfo2(job=%u flag=%u page=%u) reply[0]=0x%02x\n",
+			job_id, fg, page, reply[0]);
+	}
+	return (rsize >= 1) ? reply[0] : 0;
+}
+
+static uint8_t send_job_start_capt3(uint8_t fg, uint16_t page)
+{
+	return send_job_start_capt3_for_job(job, fg, page, false);
 }
 /*
  * Parse GetPrinterInfo reply and store Blk/Buf in printer state.
@@ -395,15 +422,99 @@ static void lbp3010_job_prologue(struct printer_state_s *state)
 	lbp2900_wait_ready(state->ops);
 }
 
-static void capt_wait_capt3_ready(struct printer_state_s *state)
+static bool capt_wait_capt3_ready_ex(struct printer_state_s *state, bool allow_cancel, int max_iters)
 {
-	for (int i = 0; i < 200; ++i) {
-		check_cancel(state);
+	for (int i = 0; i < max_iters; ++i) {
+		if (allow_cancel)
+			check_cancel(state);
 		const struct capt_status_s *s = lbp2900_get_status(state->ops);
 		if (!FLAG(s, CAPT_FL_ERROR) && !FLAG(s, CAPT_FL_CMD_BUSY))
-			return;
+			return true;
 		usleep(100000);
 	}
+	return false;
+}
+
+static void capt_wait_capt3_ready(struct printer_state_s *state)
+{
+	(void)capt_wait_capt3_ready_ex(state, true, 200);
+}
+
+static bool capt3_reserve_unit_raw(uint16_t req_job, uint8_t *reply0, uint16_t *assigned_job)
+{
+	uint8_t cmd_buf[8] = { LO(req_job), HI(req_job), 0x1E, 0x00, 0x00, 0x00, 0x00, 0x00 };
+	uint8_t buf[8] = { 0 };
+	size_t size = sizeof(buf);
+
+	capt_sendrecv(CAPT_RESERVE_UNIT, cmd_buf, sizeof(cmd_buf), buf, &size);
+	uint8_t r0 = (size >= 1) ? buf[0] : 0;
+	uint16_t jid = (size >= 4) ? WORD(buf[2], buf[3]) : 0;
+	if (reply0)
+		*reply0 = r0;
+	if (assigned_job)
+		*assigned_job = jid;
+	return (size >= 1) && !(r0 & 0x80);
+}
+
+static void capt3_wait_reserved(struct printer_state_s *state)
+{
+	for (int i = 0; i < 20; ++i) {
+		check_cancel(state);
+		const struct capt_status_s *status = lbp2900_get_status(state->ops);
+		if ((status->status[0] & (CAPT_FL_PRINTER_FREE_BIT | CAPT_FL_UNIT_FREE_BIT)) == 0)
+			break;
+		usleep(100000);
+	}
+}
+
+static bool capt3_release_unit(struct printer_state_s *state, uint16_t job_id, bool allow_cancel)
+{
+	uint8_t jbuf[2] = { LO(job_id), HI(job_id) };
+	uint8_t reply[8] = { 0 };
+	size_t rsize = sizeof(reply);
+
+	capt_sendrecv(CAPT_RELEASE_UNIT, jbuf, sizeof(jbuf), reply, &rsize);
+	uint8_t r0 = (rsize >= 1) ? reply[0] : 0;
+
+	if (rsize >= 1 && (r0 & 0x80) && r0 != 0x88) {
+		fprintf(stderr, "WARNING: CAPT: ReleaseUnit(job=%u) reply[0]=0x%02x — waiting ready and retrying\n",
+			job_id, r0);
+		capt_wait_capt3_ready_ex(state, allow_cancel, 10);
+		rsize = sizeof(reply);
+		capt_sendrecv(CAPT_RELEASE_UNIT, jbuf, sizeof(jbuf), reply, &rsize);
+		r0 = (rsize >= 1) ? reply[0] : 0;
+	}
+
+	if (rsize >= 1 && (r0 & 0x80)) {
+		fprintf(stderr, "WARNING: CAPT: ReleaseUnit(job=%u) failed reply[0]=0x%02x\n",
+			job_id, r0);
+	}
+
+	for (int i = 0; i < 20; ++i) {
+		if (allow_cancel)
+			check_cancel(state);
+		const struct capt_status_s *status = lbp2900_get_status(state->ops);
+		if (status->status[0] & CAPT_FL_PRINTER_FREE_BIT)
+			return !(rsize >= 1 && (r0 & 0x80));
+		usleep(100000);
+	}
+
+	fprintf(stderr, "WARNING: CAPT: ReleaseUnit(job=%u) timed out waiting for PRINTER_FREE\n", job_id);
+	return false;
+}
+
+static void capt3_close_and_release(struct printer_state_s *state, uint8_t job_flag,
+		uint16_t page_count, bool allow_cancel)
+{
+	uint16_t active_job = job;
+	if (active_job == 0)
+		return;
+
+	capt_wait_capt3_ready_ex(state, allow_cancel, 50);
+	send_job_start_capt3_for_job(active_job, job_flag, page_count, false);
+	capt_wait_capt3_ready_ex(state, allow_cancel, 50);
+	capt3_release_unit(state, active_job, allow_cancel);
+	job = 0;
 }
 
 static void capt_capt3_clear_latches(const struct capt_status_s *status)
@@ -532,10 +643,12 @@ static void capt_capt3_do_online(struct printer_state_s *state, const char *tag)
 
 static void lbp6000_job_prologue(struct printer_state_s *state)
 {
-	uint8_t buf[8];
-	size_t size = sizeof(buf);
+	uint8_t r0 = 0;
+	uint16_t assigned_job = 0;
+	bool reserved;
 	const struct capt_status_s *status;
 
+	job = 0;
 	state->sent_job_cont = false;
 	state->printer_page_offset = 0;
 	state->capt3_page_num = 0;
@@ -548,20 +661,65 @@ static void lbp6000_job_prologue(struct printer_state_s *state)
 
 	/* 1. ReservePrinter (0x080a7d24) MUST happen BEFORE LeaveSleep (0x080a805c)!
 	 *    Note: 0xA3A2 (AnnounceJob) has zero callers in captmoncnabf. */
-	capt_sendrecv(CAPT_RESERVE_UNIT, magicbuf_0, ARRAY_SIZE(magicbuf_0), buf, &size);
-	job = (size >= 4) ? WORD(buf[2], buf[3]) : 0;
+	reserved = capt3_reserve_unit_raw(0, &r0, &assigned_job);
 	fprintf(stderr, "WARNING: CAPT: ReserveUnit reply[0]=0x%02x job=%u (DevID=0x%04x)\n",
-		size >= 1 ? buf[0] : 0, job, state->printer_devid);
+		r0, assigned_job, state->printer_devid);
 
-	if (!(size >= 1 && (buf[0] & 0x80))) {
-		for (int i = 0; i < 20; ++i) {
+	if (!reserved) {
+		/* Match captmoncnabf stale-job reaper (0x080bff50): if the unit is free
+		 * and xstat[28..29] still holds an unclosed CAPTJob#, re-reserve it,
+		 * close with SetJobInfo2(flag=5, page=0, zero_time), and release it. */
+		uint16_t prev_stale = 0;
+		for (int reap = 0; !reserved && reap < 8; ++reap) {
 			check_cancel(state);
 			status = lbp2900_get_status(state->ops);
-			if ((status->status[0] & (CAPT_FL_PRINTER_FREE_BIT | CAPT_FL_UNIT_FREE_BIT)) == 0)
+			if (!(status->status[0] & CAPT_FL_PRINTER_FREE_BIT) || status->capt_job == 0)
 				break;
-			usleep(100000);
+			uint16_t stale = status->capt_job;
+			if (stale == prev_stale)
+				break;
+			prev_stale = stale;
+			uint8_t sr0 = 0;
+			uint16_t sjid = 0;
+			fprintf(stderr, "WARNING: CAPT: attempting stale job cleanup for CAPTJob#=%u (after ReserveUnit=0x%02x)\n",
+				stale, r0);
+			if (!capt3_reserve_unit_raw(stale, &sr0, &sjid)) {
+				fprintf(stderr, "WARNING: CAPT: ReserveUnit(stale=%u) failed reply[0]=0x%02x\n",
+					stale, sr0);
+				break;
+			}
+			job = sjid ? sjid : stale;
+			capt3_wait_reserved(state);
+			send_job_start_capt3_for_job(job, CAPT_JOBFLAG_CLEANUP, 0, true);
+			capt_wait_capt3_ready_ex(state, true, 50);
+			capt3_release_unit(state, job, true);
+			job = 0;
+			reserved = capt3_reserve_unit_raw(0, &r0, &assigned_job);
+			fprintf(stderr, "WARNING: CAPT: ReserveUnit retry reply[0]=0x%02x job=%u (after reap %u)\n",
+				r0, assigned_job, stale);
+		}
+
+		for (int retry = 0; !reserved && (r0 == 0x8d || r0 == 0xcd) && retry < 3; ++retry) {
+			check_cancel(state);
+			fprintf(stderr, "WARNING: CAPT: ReserveUnit transient busy 0x%02x, retry %d/3\n",
+				r0, retry + 1);
+			sleep(1);
+			reserved = capt3_reserve_unit_raw(0, &r0, &assigned_job);
+			fprintf(stderr, "WARNING: CAPT: ReserveUnit retry reply[0]=0x%02x job=%u\n",
+				r0, assigned_job);
+		}
+
+		if (!reserved) {
+			status = lbp2900_get_status(state->ops);
+			fprintf(stderr, "ERROR: CAPT: ReserveUnit failed (reply[0]=0x%02x Bas=0x%04x Job=%u Pages=%u/%u/%u/%u) — aborting without sending page data\n",
+				r0, status->status[0], status->capt_job,
+				status->page_decoding, status->page_printing, status->page_out, status->page_completed);
+			exit(1);
 		}
 	}
+
+	job = assigned_job;
+	capt3_wait_reserved(state);
 
 	/* 2. LeaveSleep (0x080a805c): wake from Eng & 0x8000 now that unit is reserved */
 	capt_capt3_leave_sleep(state, "job_prologue_wake");
@@ -569,20 +727,11 @@ static void lbp6000_job_prologue(struct printer_state_s *state)
 	capt_capt3_clear_latches(status);
 
 	/* 3. StartJob / PrintContinuous online check (test OFFLINE | NOTREADY | ERROR, NOT UNINIT1!) */
-	if ((size >= 1 && (buf[0] & 0x80)) ||
-	    FLAG(status, CAPT_FL_OFFLINE) ||
+	if (FLAG(status, CAPT_FL_OFFLINE) ||
 	    FLAG(status, CAPT_FL_NOTREADY) ||
 	    FLAG(status, CAPT_FL_ERROR) ||
 	    status->page_decoding != status->page_completed) {
 		capt_capt3_do_online(state, "job_prologue_purge_stale");
-		if (size >= 1 && (buf[0] & 0x80)) {
-			size = sizeof(buf);
-			capt_sendrecv(CAPT_RESERVE_UNIT, magicbuf_0, ARRAY_SIZE(magicbuf_0), buf, &size);
-			job = (size >= 4) ? WORD(buf[2], buf[3]) : 0;
-			fprintf(stderr, "WARNING: CAPT: ReserveUnit retry reply[0]=0x%02x job=%u\n",
-				size >= 1 ? buf[0] : 0, job);
-			capt_capt3_leave_sleep(state, "job_prologue_retry_wake");
-		}
 	} else {
 		/* Already online and idle (Bas=0xbc20, StartedPage == PrintedPage):
 		 * continue numbering from current hardware counter (PrintContinuous). */
@@ -592,7 +741,7 @@ static void lbp6000_job_prologue(struct printer_state_s *state)
 	capt_sendrecv(CAPT_SET_LED_STATUS, lbp3010_gpio_init, ARRAY_SIZE(lbp3010_gpio_init), NULL, 0);
 	capt_wait_capt3_ready(state);
 
-	send_job_start_capt3(1, state->capt3_page_num);
+	send_job_start_capt3(CAPT_JOBFLAG_START, 0);
 	capt_wait_capt3_ready(state);
 	log_xstatus_milestone("job_prologue_done", lbp2900_get_status(state->ops));
 }
@@ -762,8 +911,8 @@ static bool lbp2900_page_prologue(struct printer_state_s *state, const struct pa
 				(status->xstat_pap == 0x00)                 ? "NO_PAPER" : "NOT_READY";
 			fprintf(stderr, "ERROR: CAPT: printer refused GoOnline [%s] (Bas=0x%04x Aux=0x%02x Cnt=0x%02x Pap=0x%02x Eng=0x%04x) — releasing unit without sending video\n",
 				reason, status->status[0], status->aux, status->xstat_cnt, status->xstat_pap, status->xstat_eng);
-			uint8_t jbuf[2] = { LO(job), HI(job) };
-			capt_sendrecv(CAPT_RELEASE_UNIT, jbuf, 2, NULL, 0);
+			capt3_close_and_release(state, CAPT_JOBFLAG_ABORT,
+				(uint16_t)(state->ipage > 0 ? state->ipage - 1 : 0), false);
 			exit(1);
 		}
 	} else if (FLAG(status, CAPT_FL_UNINIT1) || FLAG(status, CAPT_FL_OFFLINE)) {
@@ -938,7 +1087,7 @@ static bool lbp6000_page_epilogue(struct printer_state_s *state, const struct pa
 				target_page = status->page_decoding;
 			log_xstatus_milestone("capt3_before_fire", status);
 
-			send_job_start_capt3(2, target_page);
+			send_job_start_capt3(CAPT_JOBFLAG_CONT, (uint16_t)state->ipage);
 			state->sent_job_cont = true;
 			capt_wait_capt3_ready(state);
 
@@ -950,7 +1099,7 @@ static bool lbp6000_page_epilogue(struct printer_state_s *state, const struct pa
 			status = lbp2900_get_status(state->ops);
 			log_xstatus_milestone("capt3_streamed_fire", status);
 			if (!state->sent_job_cont) {
-				send_job_start_capt3(2, target_page);
+				send_job_start_capt3(CAPT_JOBFLAG_CONT, (uint16_t)state->ipage);
 				state->sent_job_cont = true;
 				capt_wait_capt3_ready(state);
 			}
@@ -982,8 +1131,7 @@ static bool lbp6000_page_epilogue(struct printer_state_s *state, const struct pa
 		if (status->xstat_eng & (CAPT_ENG_JAM | CAPT_ENG_DOOR_OPEN | CAPT_ENG_NO_CARTRIDGE)) {
 			fprintf(stderr, "ERROR: CAPT: hardware engine error Eng=0x%04x — aborting\n",
 				status->xstat_eng);
-			uint8_t jbuf[2] = { LO(job), HI(job) };
-			capt_sendrecv(CAPT_RELEASE_UNIT, jbuf, 2, NULL, 0);
+			capt3_close_and_release(state, CAPT_JOBFLAG_ABORT, (uint16_t)state->ipage, false);
 			exit(1);
 		}
 
@@ -997,8 +1145,7 @@ static bool lbp6000_page_epilogue(struct printer_state_s *state, const struct pa
 			if (++state->page_retries > 3) {
 				fprintf(stderr, "ERROR: CAPT: printer went offline repeatedly on page %u (Bas=0x%04x Cnt=0x%02x Eng=0x%04x) — aborting\n",
 					state->ipage, status->status[0], status->xstat_cnt, status->xstat_eng);
-				uint8_t jbuf[2] = { LO(job), HI(job) };
-				capt_sendrecv(CAPT_RELEASE_UNIT, jbuf, 2, NULL, 0);
+				capt3_close_and_release(state, CAPT_JOBFLAG_ABORT, (uint16_t)state->ipage, false);
 				exit(1);
 			}
 			fprintf(stderr, "WARNING: CAPT: controller offline during print (Bas=0x%04x Cnt=0x%02x), retry %u/3\n",
@@ -1010,16 +1157,18 @@ static bool lbp6000_page_epilogue(struct printer_state_s *state, const struct pa
 
 	fprintf(stderr, "ERROR: CAPT: timed out waiting for page %u to ship (Bas=0x%04x)\n",
 		target_page, status->status[0]);
-	uint8_t jbuf[2] = { LO(job), HI(job) };
-	capt_sendrecv(CAPT_RELEASE_UNIT, jbuf, 2, NULL, 0);
+	capt3_close_and_release(state, CAPT_JOBFLAG_ABORT, (uint16_t)state->ipage, false);
 	exit(1);
 }
 
 static void lbp6000_job_epilogue(struct printer_state_s *state)
 {
-	uint8_t jbuf[2] = { LO(job), HI(job) };
 	const struct capt_status_s *status;
 	uint16_t target_page = state->capt3_page_num ? state->capt3_page_num : (uint16_t)state->ipage;
+	bool completed = false;
+
+	if (job == 0)
+		return;
 
 	for (int i = 0; i < 300; ++i) {
 		check_cancel(state);
@@ -1027,12 +1176,20 @@ static void lbp6000_job_epilogue(struct printer_state_s *state)
 		if (status->page_completed >= target_page &&
 		    !(status->aux & CAPT_AUX_PAPER_DELIVERY)) {
 			log_xstatus_milestone("capt3_job_complete", status);
-			send_job_start_capt3(6, status->page_completed);
+			completed = true;
 			break;
 		}
 		usleep(200000);
 	}
-	capt_sendrecv(CAPT_RELEASE_UNIT, jbuf, 2, NULL, 0);
+
+	if (!completed) {
+		fprintf(stderr, "WARNING: CAPT: job %u timed out waiting for page_completed >= %u — closing with ABORT\n",
+			job, target_page);
+	}
+
+	capt3_close_and_release(state,
+		completed ? CAPT_JOBFLAG_COMPLETE : CAPT_JOBFLAG_ABORT,
+		(uint16_t)state->ipage, true);
 }
 
 static bool lbp2900_page_epilogue(struct printer_state_s *state, const struct page_dims_s *dims)
@@ -1224,15 +1381,16 @@ static void lbp2900_cancel_cleanup(struct printer_state_s *state)
 
 static void lbp3010_cancel_cleanup(struct printer_state_s *state)
 {
-	uint8_t jbuf[2] = { LO(job), HI(job) };
+	if (job == 0)
+		return;
+
 	const struct capt_status_s *status = lbp2900_get_status(state->ops);
 
 	if (!FLAG(status, CAPT_FL_OFFLINE))
 		capt_sendrecv(CAPT_GO_OFFLINE, lbp3000_job_init, ARRAY_SIZE(lbp3000_job_init), NULL, 0);
 	capt_sendrecv(CAPT_DISCARD_DATA, NULL, 0, NULL, 0);
 	capt_sendrecv(CAPT_SET_LED_STATUS, lbp3010_gpio_init, ARRAY_SIZE(lbp3010_gpio_init), NULL, 0);
-	send_job_start_capt3(4, status->page_completed);
-	capt_sendrecv(CAPT_RELEASE_UNIT, jbuf, 2, NULL, 0);
+	capt3_close_and_release(state, CAPT_JOBFLAG_ABORT, (uint16_t)state->ipage, false);
 }
 
 static void lbp2900_wait_user(struct printer_state_s *state)
